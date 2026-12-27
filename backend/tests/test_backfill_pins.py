@@ -1,26 +1,37 @@
 """The one-off that re-pins places stranded by the Google Places outage.
 
-Between 10 and 30 October every searchText call returned 403, so the pipeline
-saved each place with lat NULL. Nothing retries those: geocoding runs once,
-during analysis. This covers the three cases that decide whether the script is
-safe to point at production.
+Only the network is faked. The first version of these tests replaced
+`geocode.geocode` outright, and so passed while the script crashed on the first
+place it sent to Nominatim and filed every Google hit under a second,
+country-less copy of its city.
 """
 from __future__ import annotations
+
+import httpx
+import pytest
 
 # Imported first: it sets DATABASE_URL before any app module binds the engine.
 from tests.test_api_flow import client  # noqa: F401
 
+from sqlalchemy import select  # noqa: E402
+
 from app.db import session  # noqa: E402
-from app.models import Place  # noqa: E402
+from app.models import City, Place  # noqa: E402
 from scripts import backfill_pins  # noqa: E402
 from worker import geocode  # noqa: E402
 
 
-def _add(name, *, lat=None, lng=None, source=None, external=None):
+def _add(name, *, city="Plano", country="USA", **fields):
     db = session()
     try:
-        p = Place(name=name, category="restaurant", lat=lat, lng=lng,
-                  location_source=source, external_place_id=external)
+        row = None
+        if city:
+            row = db.scalar(select(City).where(City.name == city, City.country == country))
+            if row is None:
+                row = City(name=city, country=country)
+                db.add(row)
+                db.flush()
+        p = Place(name=name, category="restaurant", city_id=row.id if row else None, **fields)
         db.add(p)
         db.commit()
         return p.id
@@ -36,61 +47,117 @@ def _get(pid):
         db.close()
 
 
-def test_hand_placed_pins_are_never_offered(client):
-    """The coordinates a person set by hand are the best ones in the database."""
-    _add("Hand Placed", lat=33.0, lng=-96.0, source="user")
-    # A hand-placed row that somehow lost its coordinates must still be spared.
-    _add("Hand Placed, No Coords", source="user")
-    _add("Stranded")
-
+def _cities():
     db = session()
     try:
-        names = {p.name for p in backfill_pins.unpinned(db)}
+        return sorted((c.name, c.country) for c in db.scalars(select(City)))
     finally:
         db.close()
 
-    assert "Stranded" in names
-    assert "Hand Placed" not in names
-    assert "Hand Placed, No Coords" not in names
 
-
-def test_apply_writes_coordinates(client, monkeypatch, capsys):
-    pid = _add("Walloons")
-    monkeypatch.setattr(geocode, "geocode", lambda ep, **kw: geocode.GeocodeResult(
-        external_place_id="gp:walloons", name=ep.name, lat=32.78, lng=-96.80,
-        address="1 Main St, Dallas, TX, USA", region="TX", city="Dallas", country="USA"))
-    monkeypatch.setattr(backfill_pins.sys, "argv",
-                        ["backfill_pins.py", "--apply", "--delay", "0"])
-
+def _run(monkeypatch, *args):
+    monkeypatch.setattr(backfill_pins.sys, "argv", ["backfill_pins.py", "--delay", "0", *args])
     assert backfill_pins.main() == 0
+
+
+def _reply(url, body, status=200):
+    return httpx.Response(status, json=body, request=httpx.Request("GET", url))
+
+
+@pytest.fixture
+def google(monkeypatch):
+    """Google answers every search with the venue asked for, at one address."""
+    monkeypatch.setattr(geocode.settings, "geocoder", "google")
+    monkeypatch.setattr(geocode.settings, "google_places_api_key", "k")
+    place = {
+        "id": "abc", "formattedAddress": "8200 Preston Rd, Plano, TX 75024, USA",
+        "location": {"latitude": 33.07, "longitude": -96.79},
+        "types": ["restaurant"], "primaryType": "restaurant",
+        "addressComponents": [{"shortText": "TX", "types": ["administrative_area_level_1"]}],
+        "rating": 4.6, "utcOffsetMinutes": -360, "photos": [{"name": "places/abc/photos/1"}],
+    }
+
+    def post(url, json=None, **_):
+        name = json["textQuery"].split(",")[0]
+        place["displayName"] = {"text": name}
+        return _reply(url, {"places": [place]})
+
+    monkeypatch.setattr(geocode.httpx, "post", post)
+    monkeypatch.setattr(geocode.httpx, "get", lambda url, **_: _reply(url, place))
+
+
+@pytest.fixture
+def osm(monkeypatch):
+    """Google refuses everything; OpenStreetMap returns `hits`."""
+    monkeypatch.setattr(geocode.settings, "geocoder", "google")
+    monkeypatch.setattr(geocode.settings, "google_places_api_key", "k")
+    monkeypatch.setattr(geocode.httpx, "post", lambda url, **_: _reply(url, {}, 403))
+    hits = []
+    monkeypatch.setattr(geocode.httpx, "get", lambda url, **_: _reply(url, hits))
+    return hits
+
+
+def test_a_google_match_is_written_and_stays_in_its_city(client, google, monkeypatch):
+    pid = _add("Uncle Zhou")
+    before = _get(pid).city_id
+    _run(monkeypatch, "--apply")
     place = _get(pid)
-    assert (place.lat, place.lng) == (32.78, -96.80)
-    assert place.external_place_id == "gp:walloons"
+    assert (place.lat, place.lng) == (33.07, -96.79)
+    assert place.external_place_id == "gp:abc"
+    assert place.photos and place.rating == 4.6
+    assert place.utc_offset_minutes == -360, "without it, open-now is wrong"
+    assert place.enriched_at is not None, "or opening the place pays for it again"
+    assert place.city_id == before
+    assert _cities() == [("Plano", "USA")], "a second Plano would split the list"
 
 
-def test_dry_run_writes_nothing(client, monkeypatch):
+def test_dry_run_writes_nothing(client, google, monkeypatch):
     pid = _add("Dinette")
-    monkeypatch.setattr(geocode, "geocode", lambda ep, **kw: geocode.GeocodeResult(
-        external_place_id="gp:dinette", name=ep.name, lat=32.75, lng=-97.33,
-        city="Fort Worth", country="USA"))
-    monkeypatch.setattr(backfill_pins.sys, "argv", ["backfill_pins.py", "--delay", "0"])
-
-    assert backfill_pins.main() == 0
-    assert _get(pid).lat is None, "dry run wrote to the database"
+    _run(monkeypatch)
+    assert _get(pid).lat is None
 
 
-def test_a_duplicate_venue_gets_the_pin_but_not_the_id(client, monkeypatch):
-    """Adopting an external id another row already holds would split the venue
-    in two. Take the coordinates, leave the id, say so."""
-    _add("Uncle Zhou Restaurant", lat=33.02, lng=-96.69, external="gp:unclezhou")
-    pid = _add("Uncle Zhou's")
-    monkeypatch.setattr(geocode, "geocode", lambda ep, **kw: geocode.GeocodeResult(
-        external_place_id="gp:unclezhou", name=ep.name, lat=33.02, lng=-96.69,
-        city="Plano", country="USA"))
-    monkeypatch.setattr(backfill_pins.sys, "argv",
-                        ["backfill_pins.py", "--apply", "--delay", "0"])
+def test_hand_placed_pins_are_never_touched(client, google, monkeypatch):
+    placed = _add("Placed", lat=1.0, lng=2.0, location_source="user")
+    cleared = _add("Placed, coords lost", location_source="user")
+    _run(monkeypatch, "--apply")
+    assert (_get(placed).lat, _get(placed).lng) == (1.0, 2.0)
+    assert _get(cleared).lat is None
 
-    assert backfill_pins.main() == 0
-    place = _get(pid)
-    assert place.lat == 33.02, "the pin is the point of the exercise"
-    assert place.external_place_id is None, "took an id that belongs to another row"
+
+def test_a_duplicate_venue_gets_the_pin_but_not_the_id(client, google, monkeypatch):
+    first, second = _add("Uncle Zhou"), _add("Uncle Zhou Restaurant")
+    _run(monkeypatch, "--apply")
+    assert _get(first).lat and _get(second).lat
+    ids = [_get(first).external_place_id, _get(second).external_place_id]
+    assert ids == ["gp:abc", None]
+
+
+def test_a_dry_run_reports_duplicates_within_the_run(client, google, monkeypatch, capsys):
+    _add("Uncle Zhou"), _add("Uncle Zhou Restaurant")
+    _run(monkeypatch)
+    assert "duplicate venues 1" in capsys.readouterr().out
+
+
+def test_the_osm_fallback_pins_and_says_so(client, osm, monkeypatch, capsys):
+    osm.append({"display_name": "Dinette, Main St, Plano, Texas, USA", "lat": "33.0",
+                "lon": "-96.7", "osm_type": "node", "osm_id": 7})
+    pid = _add("Dinette")
+    _run(monkeypatch, "--apply")
+    assert _get(pid).lat == 33.0
+    assert "Google is still failing" in capsys.readouterr().out
+
+
+def test_an_osm_namesake_in_another_town_is_held(client, osm, monkeypatch, capsys):
+    osm.append({"display_name": "Dinette, Elm St, Toledo, Ohio, USA", "lat": "41.6",
+                "lon": "-83.5", "osm_type": "node", "osm_id": 8})
+    pid = _add("Dinette")
+    _run(monkeypatch, "--apply")
+    assert _get(pid).lat is None
+    assert "needs review 1" in capsys.readouterr().out
+
+
+def test_a_place_with_no_city_is_held(client, google, monkeypatch):
+    pid = _add("Merequetengue", city=None)
+    _run(monkeypatch, "--apply")
+    assert _get(pid).lat is None
