@@ -64,11 +64,14 @@ def test_geocode_name_verification():
         instagram_handle = "devocion"
         city = "New York"
         neighborhood = None
+        category = "cafe"
 
     p = P()
-    assert geocode._result_names_venue(p, "Devocion, 69 Grand St, Brooklyn, New York")
+    assert geocode._result_names_venue(
+        p, {"class": "amenity", "display_name": "Devocion, 69 Grand St, Brooklyn, New York"})
     # City-centroid style result must be rejected (wrong-pin protection)
-    assert not geocode._result_names_venue(p, "New York, United States")
+    assert not geocode._result_names_venue(
+        p, {"class": "boundary", "display_name": "New York, United States"})
 
 
 def test_extraction_schema_has_country_fields():

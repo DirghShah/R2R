@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 import logging
+import unicodedata
 from dataclasses import dataclass, field
 
 import httpx
@@ -364,6 +365,80 @@ def name_similarity(a: str | None, b: str | None) -> float:
     return difflib.SequenceMatcher(None, match_key(a), match_key(b)).ratio()
 
 
+# Words that say what kind of place it is, not which one. Sharing "grill" or
+# "tacos" is no evidence that two names are the same venue.
+_GENERIC_NAME_WORDS = {
+    "the", "and", "cafe", "coffee", "restaurant", "bar", "hotel", "club", "house", "shop",
+    "grill", "kitchen", "bakery", "bistro", "diner", "eatery", "tavern", "pub", "lounge",
+    "food", "foods", "pizza", "pizzeria", "taco", "tacos", "taqueria", "sushi", "ramen",
+    "noodle", "noodles", "burger", "burgers", "bbq", "tea", "market", "street", "downtown",
+    "mexican", "italian", "chinese", "japanese", "korean", "thai", "indian",
+}
+# Google's types for things that have an address but aren't a venue.
+_NOT_A_VENUE = {
+    "route", "intersection", "street_address", "locality", "sublocality", "neighborhood",
+    "postal_code", "political", "administrative_area_level_1", "administrative_area_level_2",
+    "administrative_area_level_3", "country",
+}
+
+
+def _fold(text: str | None) -> str:
+    """match_key without accents, so "Café" and "Cafe" are one word."""
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return match_key("".join(ch for ch in decomposed if not unicodedata.combining(ch)))
+
+
+def _names_match(place, candidate_name: str | None) -> bool:
+    """Is this candidate plausibly the venue that was named, by name alone?
+
+    The weighted score can't ask this. Right city plus right category is 0.465
+    of the 0.55 it needs, so any restaurant in town cleared it on a name that
+    was 21% similar: "Rockin Reys" was matched to "Rex's Bar & Grill". A venue
+    Google doesn't know must come back unpinned, not as its neighbour.
+    """
+    theirs = _fold(candidate_name)
+    ours = [_fold(n) for n in (
+        place.name, (place.instagram_handle or "").replace("_", " ").replace(".", " ")) if n]
+    ours = [n for n in ours if n]
+    # A name in another script ("鮨さいとう") can't be compared with Google's
+    # English one ("Sushi Saito"). Leave those to the score.
+    if not theirs.isascii() or not all(n.isascii() for n in ours):
+        return True
+
+    local = set(_fold(f"{place.city or ''} {place.neighborhood or ''}").split())
+
+    def distinctive(name: str) -> list[str]:
+        return [w for w in name.split() if w not in _GENERIC_NAME_WORDS and w not in local]
+
+    squashed, their_words = theirs.replace(" ", ""), distinctive(theirs)
+    for name in ours:
+        our_words = distinctive(name)
+        if any(len(w) >= 3 for w in set(our_words) & set(their_words)):
+            return True
+        # Handles and transcripts run words together: "yobowltx" is "Yo! Bowl".
+        joined = name.replace(" ", "")
+        if min(len(joined), len(squashed)) >= 5 and (joined in squashed or squashed in joined):
+            return True
+        # Misspellings and mishearings. Judged on the distinctive words, or two
+        # places in "Fort Worth" look alike for that reason; a name with none
+        # ("The Coffee Shop") has to match nearly outright.
+        if our_words and their_words:
+            a, b, floor = " ".join(our_words), " ".join(their_words), 0.6
+        else:
+            a, b, floor = name, theirs, 0.85
+        if difflib.SequenceMatcher(None, a, b).ratio() >= floor:
+            return True
+    return False
+
+
+def _is_venue(place, cand: dict) -> bool:
+    if place.category == "sight":
+        return True  # a famous street or square is the sight
+    primary = cand.get("primaryType")
+    kinds = {primary} if primary else set(cand.get("types") or [])
+    return not (kinds & _NOT_A_VENUE)
+
+
 def _score_candidate(place, cand: dict) -> float:
     """Weighted match score in [0,1]. Protects against Google's top result being
     the wrong venue/branch: name similarity + locality + category + neighborhood.
@@ -400,8 +475,15 @@ def _score_candidate(place, cand: dict) -> float:
 
 def _google(place, address_hint: str | None = None) -> GeocodeResult:
     unpinned = GeocodeResult(name=place.name, city=place.city, country=getattr(place, "country", None))
-    candidates = _places_text_search(place, address_hint)
+    # With a street address from the platform the search is already aimed at one
+    # building, so a venue listed there under another name is still the one.
+    candidates = [
+        c for c in _places_text_search(place, address_hint)
+        if _is_venue(place, c)
+        and (address_hint or _names_match(place, (c.get("displayName") or {}).get("text")))
+    ]
     if not candidates:
+        log.info("google: nothing matching %r by name — no pin", place.name)
         return unpinned
 
     scored = sorted((( _score_candidate(place, c), c) for c in candidates),
@@ -665,28 +747,13 @@ def _places_details(place_id: str, place) -> GeocodeResult:
     )
 
 
-_STOPWORDS = {"the", "and", "cafe", "coffee", "restaurant", "bar", "hotel", "club", "house", "shop"}
-
-
-def _name_tokens(text: str) -> set[str]:
-    return {
-        t for t in "".join(ch.lower() if ch.isalnum() else " " for ch in text).split()
-        if len(t) >= 3 and t not in _STOPWORDS
-    }
-
-
-def _result_names_venue(place, display_name: str) -> bool:
-    """A correct hit names the venue in its display_name. Without this check,
-    Nominatim happily returns the city centroid for an unknown venue — a pin in
-    the wrong spot, which is worse than no pin."""
-    hay = _name_tokens(display_name)
-    if _name_tokens(place.name) & hay:
-        return True
-    if place.instagram_handle:
-        handle_words = place.instagram_handle.replace("_", " ").replace(".", " ")
-        if _name_tokens(handle_words) & hay:
-            return True
-    return False
+def _result_names_venue(place, result: dict) -> bool:
+    """Is this hit the venue itself? Nominatim happily returns the city centroid,
+    or a road sharing a word with the name, for a venue it doesn't know — a pin
+    in the wrong spot, which is worse than no pin."""
+    if place.category != "sight" and result.get("class") in {"highway", "place", "boundary"}:
+        return False
+    return _names_match(place, (result.get("display_name") or "").split(",")[0])
 
 
 def _nominatim(place) -> GeocodeResult:
@@ -705,7 +772,9 @@ def _nominatim(place) -> GeocodeResult:
     candidates = list(dict.fromkeys(filter(None, [
         ", ".join(p for p in [n, nb, c, co] if p),   # full with neighborhood
         ", ".join(p for p in [n, c, co] if p),        # without neighborhood
-        ", ".join(p for p in [n, co] if p),            # name + country only
+        # Without a city there is nothing better to ask. With one, this would
+        # only add namesakes in other towns.
+        None if c else ", ".join(p for p in [n, co] if p),
         handle_q,                                       # handle-based fallback
     ])))
 
@@ -725,7 +794,7 @@ def _nominatim(place) -> GeocodeResult:
 
         for top in results:
             display = top.get("display_name") or ""
-            if not _result_names_venue(place, display):
+            if not _result_names_venue(place, top):
                 continue  # matched only the city/street — wrong pin, keep looking
             return GeocodeResult(
                 external_place_id=f"osm:{top.get('osm_type','')}/{top.get('osm_id','')}",
